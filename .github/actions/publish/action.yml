@@ -1,0 +1,71 @@
+name: Publish
+description: Upload this build to the Latest release; clean old files per product group, keep other products; update title timestamp
+
+runs:
+  using: composite
+  steps:
+    - name: Download Artifact
+      uses: MoFishFish/workflows/download-artifact@v1
+      with:
+        pattern: '*'
+        path: dist
+        merge-multiple: true
+
+    - name: Publish Release
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        GH_REPO: ${{ github.repository }}
+      run: |
+        set -euo pipefail
+        TAG="latest"
+        ASSETS=(dist/*)
+        if [ ! -e "${ASSETS[0]}" ]; then
+          echo "::error::No artifacts to publish"
+          exit 1
+        fi
+        TITLE="$(date -u +%Y%m%d%H%M)"
+        STAMP="$(date -u "+%Y-%m-%d %H:%M UTC")"
+
+        # release 不存在则创建，不删除已有 release
+        if ! gh release view "$TAG" >/dev/null 2>&1; then
+          gh release create "$TAG" \
+            --target "$GITHUB_SHA" \
+            --title "$TITLE" \
+            --notes "$STAMP" \
+            --latest
+        fi
+
+        # 分组键 = 去掉版本段后的剩余部分（版本段形如 1.15.0-beta.4）：
+        #   SFI-1.15.0-beta.4-official-ios-arm64-unsigned.ipa -> SFI-official-ios-arm64-unsigned.ipa
+        #   SFI-1.15.0-beta.2-reF1nd-ios-arm64-unsigned.ipa   -> SFI-reF1nd-ios-arm64-unsigned.ipa
+        #   cf-windows-amd64.exe                              -> cf-windows-amd64.exe（无版本段，原样）
+        group_of() {
+          printf '%s' "$1" | sed -E 's/-([0-9]+\.[0-9]+(\.[0-9]+)?(-(alpha|beta|rc)[0-9.]*)?)-/-/'
+        }
+
+        # 含版本号的产物（如 -1.15.0-）才会换名字，需要清旧版；
+        # 固定名产物（cf-windows-amd64.exe）靠 --clobber 覆盖，不清同组其它架构
+        has_version() { printf '%s' "$1" | grep -q -- '-[0-9][0-9]*\.[0-9]'; }
+
+        NEW_NAMES="$(for f in "${ASSETS[@]}"; do basename "$f"; done)"
+        NEW_GROUPS="$(for f in "${ASSETS[@]}"; do group_of "$(basename "$f")"; done | sort -u)"
+
+        while IFS= read -r name; do
+          [ -z "$name" ] && continue
+          # 本次已上传的同名文件交给 --clobber
+          if printf '%s\n' "$NEW_NAMES" | grep -qxF "$name"; then
+            continue
+          fi
+          g="$(group_of "$name")"
+          if printf '%s\n' "$NEW_GROUPS" | grep -qxF "$g" && has_version "$name"; then
+            echo "removing old asset: $name (group $g)"
+            gh release delete-asset "$TAG" "$name" --yes || true
+          fi
+        done < <(gh release view "$TAG" --json assets -q '.assets[].name')
+
+        gh release upload "$TAG" "${ASSETS[@]}" --clobber
+        gh release edit "$TAG" --title "$TITLE" --notes "$STAMP" --latest
+
+        echo "release: https://github.com/$GITHUB_REPOSITORY/releases/tag/$TAG"
+        echo "assets now: $(gh release view "$TAG" --json assets -q '.assets[].name' | tr '\n' ' ')"

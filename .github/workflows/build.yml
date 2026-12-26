@@ -1,0 +1,356 @@
+name: Build
+
+# 独立仓库手动触发：macOS(Xcode 27) 上 make lib_apple 编 Libbox
+# -> xcodebuild 无签名编 SFI -> 打未签名 IPA（给 LCSign / AltStore 等工具重签）
+#
+# 一份流程同时管两个变体，步骤完全共用（YAML anchor），只有这些参数不同：
+#   official -> SagerNet/sing-box@testing
+#   reF1nd   -> reF1nd/sing-box@reF1nd-testing
+#
+# 关键：sing-box 的 testing 分支 submodule 钉的 clients/apple 是老写法（根目录找
+# Libbox.xcframework），必须切到 sing-box-for-apple 的 dev 分支 —— 那里 xcodeproj
+# 用 XCLocalSwiftPackageReference "Frameworks/Libbox"，Libbox 是标准 SwiftPM 本地包。
+on:
+  workflow_dispatch:
+    inputs:
+      official_core_ref:
+        description: "sing-box Core Ref (official)"
+        required: false
+        default: ""
+        type: string
+      ref1nd_core_ref:
+        description: "sing-box Core Ref (reF1nd)"
+        required: false
+        default: ""
+        type: string
+      apple_client_ref:
+        description: "Apple Client Ref"
+        required: false
+        default: ""
+        type: string
+      build_all:
+        description: "Build All"
+        required: false
+        type: boolean
+        default: false
+      patch_libbox_compat:
+        description: "Patch Libbox Compat (reF1nd)"
+        required: false
+        type: boolean
+        default: false
+      build_cf:
+        description: "Build CF (windows-amd64)"
+        required: false
+        type: boolean
+        default: false
+      build_sfi_official:
+        description: "Build SFI (official)"
+        required: false
+        type: boolean
+        default: false
+      build_sfi_ref1nd:
+        description: "Build SFI (reF1nd)"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  actions: write
+  contents: write
+
+concurrency:
+  group: releases
+  cancel-in-progress: true
+
+env:
+  APPLE_CLIENT_REF: dev
+  GO_VERSION: "1.27.5"
+  BASE_PACKAGE_IDENTIFIER: "io.nekohasekai.sfajb"
+
+jobs:
+  resolve_core_official:
+    name: Resolve Core Commit (official)
+    if: ${{ inputs.build_all || inputs.build_sfi_official }}
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.sha.outputs.sha }}
+    steps:
+      - name: Checkout
+        uses: MoFishFish/workflows/checkout@v1
+
+      - name: Resolve
+        id: sha
+        uses: ./.github/actions/resolve-commit
+        with:
+          repository: SagerNet/sing-box
+          ref: ${{ inputs.official_core_ref || 'testing' }}
+          label: official
+
+  resolve_core_ref1nd:
+    name: Resolve Core Commit (reF1nd)
+    if: ${{ inputs.build_all || inputs.build_sfi_ref1nd }}
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.sha.outputs.sha }}
+    steps:
+      - name: Checkout
+        uses: MoFishFish/workflows/checkout@v1
+
+      - name: Resolve
+        id: sha
+        uses: ./.github/actions/resolve-commit
+        with:
+          repository: reF1nd/sing-box
+          ref: ${{ inputs.ref1nd_core_ref || 'reF1nd-testing' }}
+          label: reF1nd
+
+  resolve_client_apple:
+    name: Resolve Client Commit (Apple)
+    if: ${{ inputs.build_all || inputs.build_sfi_official || inputs.build_sfi_ref1nd }}
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.sha.outputs.sha }}
+    steps:
+      - name: Checkout
+        uses: MoFishFish/workflows/checkout@v1
+
+      - name: Resolve
+        id: sha
+        uses: ./.github/actions/resolve-commit
+        with:
+          repository: SagerNet/sing-box-for-apple
+          ref: ${{ inputs.apple_client_ref || 'dev' }}
+          label: client
+
+  build_sfi:
+    name: Build SFI (${{ matrix.variant }})
+    needs: [resolve_core_official, resolve_core_ref1nd, resolve_client_apple]
+    if: ${{ always() && (inputs.build_all || inputs.build_sfi_official || inputs.build_sfi_ref1nd) }}
+    runs-on: ${{ matrix.run && 'xcode-27' || 'ubuntu-latest' }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: official
+            run: ${{ inputs.build_all || inputs.build_sfi_official }}
+          - variant: reF1nd
+            run: ${{ inputs.build_all || inputs.build_sfi_ref1nd }}
+    env:
+      SOURCE_REPO: ${{ matrix.variant == 'official' && 'SagerNet/sing-box' || 'reF1nd/sing-box' }}
+      SOURCE_REF: ${{ matrix.variant == 'official' && 'testing' || 'reF1nd-testing' }}
+      SCHEME: SFI
+      DESTINATION: "generic/platform=iOS"
+      BUILD_DIR: Release-iphoneos
+      PKG_EXT: ipa
+      TAG_EXCLUDE: ${{ matrix.variant == 'official' && '-reF1nd' || '' }}
+      TAG_INCLUDE: ${{ matrix.variant == 'reF1nd' && '-reF1nd' || '' }}
+      PRODUCT: SFI
+      TARGET_OS: ios
+      TARGET_ARCH: arm64
+    steps: &build_steps
+      - name: Checkout
+        if: ${{ matrix.run }}
+        uses: MoFishFish/workflows/checkout@v1
+
+      - name: Checkout
+        if: ${{ matrix.run }}
+        uses: ./.github/actions/checkout
+        with:
+          core-repo: ${{ env.SOURCE_REPO }}
+          core-ref: ${{ env.SOURCE_REF }}
+          core-sha: ${{ matrix.variant == 'official' && needs.resolve_core_official.outputs.sha || needs.resolve_core_ref1nd.outputs.sha }}
+          client-path: clients/apple
+          client-sha: ${{ needs.resolve_client_apple.outputs.sha }}
+          client-ref: ${{ inputs.apple_client_ref || env.APPLE_CLIENT_REF }}
+          verify-apple: 'true'
+
+      - name: Patch Libbox Compat
+        if: ${{ matrix.run && inputs.patch_libbox_compat && env.SOURCE_REF == 'reF1nd-testing' }}
+        uses: ./.github/actions/patch-libbox-compat
+        with:
+          client-dir: src/clients/apple
+          token: ${{ secrets.GH_TOKEN }}
+
+      - uses: MoFishFish/workflows/setup-go@v1
+        if: ${{ matrix.run }}
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: false
+
+      - name: Cache Go Modules
+        if: ${{ matrix.run }}
+        uses: MoFishFish/workflows/cache@v1
+        with:
+          path: ~/go/pkg/mod
+          key: go-mod-macos-${{ hashFiles('src/go.sum') }}
+          restore-keys: go-mod-macos-
+
+      - name: Cache Go Build
+        if: ${{ matrix.run }}
+        uses: MoFishFish/workflows/cache@v1
+        with:
+          path: ~/Library/Caches/go-build
+          key: go-build-macos-${{ github.job }}-${{ hashFiles('src/go.sum') }}
+          restore-keys: go-build-macos-${{ github.job }}-
+
+      - name: Resolve Version Tag
+        if: ${{ matrix.run }}
+        id: ver
+        uses: ./.github/actions/resolve-version-tag
+        with:
+          dir: src
+          core-ref: ${{ matrix.variant == 'official' && inputs.official_core_ref || inputs.ref1nd_core_ref }}
+          include: ${{ env.TAG_INCLUDE }}
+          exclude: ${{ env.TAG_EXCLUDE }}
+
+      - name: Build Library
+        if: ${{ matrix.run }}
+        working-directory: src
+        env:
+          GOTOOLCHAIN: local
+        run: |
+          make lib_apple TARGET=ios/arm64 VERSION="${{ steps.ver.outputs.version }}" OUT=dist
+          ls -la dist/Libbox
+          rm -rf clients/apple/Frameworks/Libbox
+          mkdir -p clients/apple/Frameworks/Libbox
+          cp -R dist/Libbox/. clients/apple/Frameworks/Libbox/
+          ls -la clients/apple/Frameworks/Libbox
+
+      - name: Build Client
+        if: ${{ matrix.run }}
+        working-directory: src/clients/apple
+        env:
+          DISABLE_SWIFTLINT: "1"
+        run: |
+          BID="io.nekohasekai.sfajb"
+          GID="group.$BID"
+          echo "bundle id : $BID"
+          echo "app group : $GID"
+          echo "BID=$BID" >> "$GITHUB_ENV"
+          echo "GID=$GID" >> "$GITHUB_ENV"
+          xcodebuild build \
+            -skipMacroValidation -skipPackagePluginValidation \
+            -scheme "$SCHEME" -configuration Release \
+            -destination "$DESTINATION" \
+            -derivedDataPath "$RUNNER_TEMP/DerivedData" \
+            SWIFT_ACTIVE_COMPILATION_CONDITIONS='$(inherited) TESTFLIGHT' \
+            BASE_PACKAGE_IDENTIFIER="$BID" \
+            APP_GROUP_IDENTIFIER="$GID" \
+            MARKETING_VERSION="${{ steps.ver.outputs.version }}" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+            > "$RUNNER_TEMP/build.log" 2>&1 || true
+          echo "---- BUILD FAILED 摘要 ----"
+          grep -n "The following build commands failed" -A 5 "$RUNNER_TEMP/build.log" || true
+          echo "---- 前 40 条 error ----"
+          grep -n "error:" "$RUNNER_TEMP/build.log" | head -40 || true
+          echo "---- xcode 版本 ----"
+          xcodebuild -version || true
+          echo "---- build.log 尾部 60 行 ----"
+          tail -60 "$RUNNER_TEMP/build.log" || true
+          APP="$RUNNER_TEMP/DerivedData/Build/Products/$BUILD_DIR/sing-box.app"
+          EXE="$APP/sing-box"; [ -f "$EXE" ] || EXE="$APP/Contents/MacOS/sing-box"
+          test -f "$EXE"
+          ls -lh "$EXE"
+
+      - name: Package
+        if: ${{ matrix.run }}
+        run: |
+          set -euo pipefail
+          APP="$RUNNER_TEMP/DerivedData/Build/Products/$BUILD_DIR/sing-box.app"
+          VERSION="${{ steps.ver.outputs.version }}"
+          EXE="$APP/sing-box"; [ -f "$EXE" ] || EXE="$APP/Contents/MacOS/sing-box"
+          test -f "$EXE"
+          OUT="$RUNNER_TEMP/${PRODUCT}-${VERSION}-${TARGET_OS}-${TARGET_ARCH}-unsigned.${PKG_EXT}"
+          rm -rf "$RUNNER_TEMP/stage"
+          mkdir -p "$RUNNER_TEMP/stage"
+          case "$PKG_EXT" in
+            ipa)
+              # iOS：清签名残留，装进 Payload/ 再压成 ipa
+              rm -rf "$APP/_CodeSignature" "$APP/embedded.mobileprovision"
+              find "$APP" -name '*.mobileprovision' -delete
+              mkdir -p "$RUNNER_TEMP/stage/Payload"
+              cp -R "$APP" "$RUNNER_TEMP/stage/Payload/"
+              (cd "$RUNNER_TEMP/stage" && zip -qry "$OUT" Payload)
+              ;;
+            pkg)
+              # macOS：pkgbuild 出安装包，装到 /Applications
+              BUNDLE_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Contents/Info.plist")"
+              pkgbuild --component "$APP" --install-location /Applications \
+                --identifier "$BUNDLE_ID" "$OUT"
+              ;;
+            *)
+              # 其它平台：整个 .app 打包成 zip
+              cp -R "$APP" "$RUNNER_TEMP/stage/"
+              (cd "$RUNNER_TEMP/stage" && zip -qry "$OUT" "$(basename "$APP")")
+              ;;
+          esac
+          ls -lh "$OUT"
+          echo "OUT_PATH=$OUT" >> "$GITHUB_ENV"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+
+      - uses: MoFishFish/workflows/upload-artifact@v1
+        if: ${{ matrix.run }}
+        with:
+          name: ${{ env.PRODUCT }}-${{ steps.ver.outputs.version }}-${{ env.TARGET_OS }}-${{ env.TARGET_ARCH }}-unsigned.ipa
+          path: ${{ env.OUT_PATH }}
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+
+
+
+  build_cf:
+    name: Build CF (${{ matrix.platform }}-${{ matrix.arch }})
+    if: ${{ inputs.build_cf || inputs.build_all }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: windows, arch: amd64 }
+    steps:
+      - name: Checkout
+        uses: MoFishFish/workflows/checkout@v1
+
+      - name: Checkout
+        uses: MoFishFish/workflows/checkout@v1
+        with:
+          fetch-depth: 1
+          path: cf-src
+          repository: MoFishFish/cf
+          token: ${{ secrets.GH_TOKEN }}
+
+      - name: Build Client
+        uses: ./.github/actions/build-cf
+        with:
+          working-dir: cf-src
+          go-version: '1.21'
+          product-version: '99.99.99.99'
+          output-name: 'cf-${{ matrix.platform }}-${{ matrix.arch }}.exe'
+          package: './cmd/cf'
+          run-tests: 'true'
+
+  publish:
+    name: Publish Release
+    needs: [build_sfi, build_cf]
+    if: ${{ always() && (needs.build_sfi.result == 'success' || needs.build_cf.result == 'success') }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: MoFishFish/workflows/checkout@v1
+
+      - name: Publish Release
+        uses: ./.github/actions/publish
+
+  cleanup:
+    name: Cleanup Runs
+    needs: [build_sfi, build_cf, publish]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Cleanup Runs
+        uses: MoFishFish/workflows/cleanup-runs@v1
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPOSITORY: ${{ github.repository }}

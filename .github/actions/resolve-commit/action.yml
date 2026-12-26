@@ -1,0 +1,45 @@
+name: Resolve Commit
+description: Resolve a git ref (branch / tag / commit) to a full commit SHA
+
+inputs:
+  repository:
+    description: Repository in owner/repo form
+    required: true
+  ref:
+    description: Branch, tag or commit
+    required: true
+  label:
+    description: Label used in log output
+    required: false
+    default: ''
+
+outputs:
+  sha:
+    description: Full commit SHA
+    value: ${{ steps.resolve.outputs.sha }}
+  ref:
+    description: The ref that was resolved
+    value: ${{ steps.resolve.outputs.ref }}
+
+runs:
+  using: composite
+  steps:
+    - id: resolve
+      shell: bash
+      run: |
+        set -euo pipefail
+        REPO="${{ inputs.repository }}"
+        REF="${{ inputs.ref }}"
+        LABEL="${{ inputs.label }}"
+        TMPDIR="$(mktemp -d)"
+        git init -q "$TMPDIR"
+        git -C "$TMPDIR" remote add origin "https://github.com/$REPO.git"
+        if ! git -C "$TMPDIR" fetch -q --depth 1 origin "$REF" 2>/dev/null; then
+          echo "invalid ref: $REF ($REPO)" >&2
+          exit 1
+        fi
+        SHA="$(git -C "$TMPDIR" rev-parse FETCH_HEAD)"
+        rm -rf "$TMPDIR"
+        echo "${LABEL:+$LABEL: }$REPO@$REF -> $SHA"
+        echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+        echo "ref=$REF" >> "$GITHUB_OUTPUT"
