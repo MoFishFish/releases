@@ -1,0 +1,112 @@
+name: Build CF
+description: Generate rsrc resource, cross-compile CF into a single Windows GUI exe and upload artifact
+
+inputs:
+  go-version:
+    description: Go version
+    required: false
+    default: '1.21'
+  product-version:
+    description: Product version (written into PE resource and -X)
+    required: false
+    default: '99.99.99.99'
+  output-name:
+    description: Output file name
+    required: false
+    default: 'cf-windows-amd64.exe'
+  package:
+    description: Go build target package
+    required: false
+    default: './cmd/cf'
+  run-tests:
+    description: Run go test ./... first
+    required: false
+    default: 'true'
+  artifact-name:
+    description: Artifact name (default <output-name>-<sha>)
+    required: false
+    default: ''
+  working-dir:
+    description: Source directory (relative to workspace)
+    required: false
+    default: '.'
+
+outputs:
+  exe:
+    description: Output path
+    value: ${{ inputs.output-name }}
+  build-version:
+    description: Build number yyyyMMddHHmm
+    value: ${{ steps.build.outputs.build-version }}
+
+runs:
+  using: composite
+  steps:
+    - name: Setup Go
+      uses: MoFishFish/workflows/setup-go@v1
+      with:
+        go-version: ${{ inputs.go-version }}
+        cache: true
+        cache-dependency-path: ${{ inputs.working-dir }}/go.sum
+
+    - name: Show Toolchain
+      shell: bash
+      working-directory: ${{ inputs.working-dir }}
+      run: |
+        go version
+        go env GOOS GOARCH CGO_ENABLED
+
+    - name: Test
+      if: inputs.run-tests == 'true'
+      shell: bash
+      working-directory: ${{ inputs.working-dir }}
+      run: go test ./...
+
+    - name: Install GoVersionInfo
+      shell: bash
+      run: go install github.com/josephspurrier/goversioninfo/cmd/goversioninfo@latest
+
+    - name: Build
+      id: build
+      shell: bash
+      working-directory: ${{ inputs.working-dir }}
+      env:
+        INPUT_PRODUCT: ${{ inputs.product-version }}
+        INPUT_OUTPUT: ${{ inputs.output-name }}
+        INPUT_PACKAGE: ${{ inputs.package }}
+        # app.manifest（单行 XML，UTF-8 无 BOM）
+        MANIFEST_B64: PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0iVVRGLTgiIHN0YW5kYWxvbmU9InllcyI/Pjxhc3NlbWJseSB4bWxucz0idXJuOnNjaGVtYXMtbWljcm9zb2Z0LWNvbTphc20udjEiIG1hbmlmZXN0VmVyc2lvbj0iMS4wIj48dHJ1c3RJbmZvIHhtbG5zPSJ1cm46c2NoZW1hcy1taWNyb3NvZnQtY29tOmFzbS52MyI+PHNlY3VyaXR5PjxyZXF1ZXN0ZWRQcml2aWxlZ2VzPjxyZXF1ZXN0ZWRFeGVjdXRpb25MZXZlbCBsZXZlbD0iYXNJbnZva2VyIiB1aUFjY2Vzcz0iZmFsc2UiLz48L3JlcXVlc3RlZFByaXZpbGVnZXM+PC9zZWN1cml0eT48L3RydXN0SW5mbz48L2Fzc2VtYmx5Pg==
+        # versioninfo.json 模板（@PRODUCT@ / @OUTPUT@ 占位符）
+        VERSIONINFO_B64: ewogICJGaXhlZEZpbGVJbmZvIjogewogICAgIkZpbGVWZXJzaW9uIjogewogICAgICAiTWFqb3IiOiA5OSwKICAgICAgIk1pbm9yIjogOTksCiAgICAgICJQYXRjaCI6IDk5LAogICAgICAiQnVpbGQiOiA5OQogICAgfSwKICAgICJQcm9kdWN0VmVyc2lvbiI6IHsKICAgICAgIk1ham9yIjogOTksCiAgICAgICJNaW5vciI6IDk5LAogICAgICAiUGF0Y2giOiA5OSwKICAgICAgIkJ1aWxkIjogOTkKICAgIH0KICB9LAogICJTdHJpbmdGaWxlSW5mbyI6IHsKICAgICJDb21wYW55TmFtZSI6ICLmnInlhbPpg6jpl6giLAogICAgIkZpbGVEZXNjcmlwdGlvbiI6ICLnqb/otorngavnur/lkK/liqjlmagiLAogICAgIkZpbGVWZXJzaW9uIjogIkBQUk9EVUNUQCIsCiAgICAiSW50ZXJuYWxOYW1lIjogIuepv+i2iueBq+e6v+WQr+WKqOWZqCIsCiAgICAiTGVnYWxDb3B5cmlnaHQiOiAi5pyJ5YWz6YOo6ZeoIiwKICAgICJPcmlnaW5hbEZpbGVuYW1lIjogIkBPVVRQVVRAIiwKICAgICJQcm9kdWN0TmFtZSI6ICLnqb/otorngavnur/lkK/liqjlmagiLAogICAgIlByb2R1Y3RWZXJzaW9uIjogIkBQUk9EVUNUQCIKICB9LAogICJWYXJGaWxlSW5mbyI6IHsKICAgICJUcmFuc2xhdGlvbiI6IHsKICAgICAgIkxhbmdJRCI6IDIwNTIsCiAgICAgICJDaGFyc2V0SUQiOiAxMjAwCiAgICB9CiAgfSwKICAiSWNvblBhdGgiOiAiYXBwLmljbyIsCiAgIk1hbmlmZXN0UGF0aCI6ICJhcHAubWFuaWZlc3QiCn0=
+      run: |
+        set -euo pipefail
+        export PATH="$(go env GOPATH)/bin:$PATH"
+        export GOOS=windows GOARCH=amd64 CGO_ENABLED=0
+
+        BUILD_VERSION="$(date -u +%Y%m%d%H%M)"
+        echo "build-version=$BUILD_VERSION" >> "$GITHUB_OUTPUT"
+
+        printf '%s' "$MANIFEST_B64" | base64 -d > app.manifest
+        printf '%s' "$VERSIONINFO_B64" | base64 -d \
+          | sed -e "s/@PRODUCT@/${INPUT_PRODUCT}/g" -e "s/@OUTPUT@/${INPUT_OUTPUT}/g" \
+          > versioninfo.json
+
+        PKG_DIR="$INPUT_PACKAGE"
+        mkdir -p "$PKG_DIR"
+        goversioninfo -64 -o "$PKG_DIR/rsrc.syso" versioninfo.json
+
+        go build -trimpath -buildvcs=false \
+          -ldflags="-s -w -H windowsgui -X cf/internal/version.Build=${BUILD_VERSION} -X cf/internal/version.Product=${INPUT_PRODUCT}" \
+          -o "$INPUT_OUTPUT" "$INPUT_PACKAGE"
+
+        rm -f versioninfo.json app.manifest "$PKG_DIR/rsrc.syso"
+        ls -la "$INPUT_OUTPUT"
+        file "$INPUT_OUTPUT"
+
+    - name: Upload Artifact
+      uses: MoFishFish/workflows/upload-artifact@v1
+      with:
+        name: ${{ inputs.artifact-name != '' && inputs.artifact-name || inputs.output-name }}-${{ github.sha }}
+        path: ${{ inputs.working-dir }}/${{ inputs.output-name }}
+        if-no-files-found: error
+        retention-days: 3

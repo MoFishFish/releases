@@ -1,0 +1,66 @@
+name: Checkout
+description: Checkout the sing-box core and an optional client submodule at pinned commits
+
+inputs:
+  core-repo:
+    description: Core repository (owner/repo)
+    required: true
+  core-ref:
+    description: Core branch used for the clone
+    required: true
+  core-sha:
+    description: Core commit to checkout
+    required: true
+  client-path:
+    description: Client submodule path (empty to skip)
+    required: false
+    default: ''
+  client-sha:
+    description: Client commit to checkout
+    required: false
+    default: ''
+  client-ref:
+    description: Client branch or ref used when client-sha is empty
+    required: false
+    default: ''
+  verify-apple:
+    description: Assert the Apple client uses the SwiftPM Libbox layout
+    required: false
+    default: 'false'
+
+runs:
+  using: composite
+  steps:
+    - name: Checkout
+      shell: bash
+      env:
+        CORE_REPO: ${{ inputs.core-repo }}
+        CORE_REF: ${{ inputs.core-ref }}
+        CORE_SHA: ${{ inputs.core-sha }}
+        CLIENT_PATH: ${{ inputs.client-path }}
+        CLIENT_SHA: ${{ inputs.client-sha }}
+        CLIENT_REF: ${{ inputs.client-ref }}
+        VERIFY_APPLE: ${{ inputs.verify-apple }}
+      run: |
+        set -euo pipefail
+        git clone --depth 1 --branch "$CORE_REF" "https://github.com/$CORE_REPO.git" src
+        git -C src fetch --depth 1 origin "$CORE_SHA"
+        git -C src checkout -q FETCH_HEAD
+        git -C src log --oneline -1
+
+        if [ -n "$CLIENT_PATH" ]; then
+          git -C src submodule update --init --recursive --depth 1 "$CLIENT_PATH"
+          if [ -n "$CLIENT_SHA" ]; then
+            git -C "src/$CLIENT_PATH" fetch --depth 1 origin "$CLIENT_SHA"
+            git -C "src/$CLIENT_PATH" checkout -q FETCH_HEAD
+          else
+            git -C "src/$CLIENT_PATH" fetch --depth 1 origin "$CLIENT_REF"
+            git -C "src/$CLIENT_PATH" checkout "$CLIENT_REF"
+          fi
+          git -C "src/$CLIENT_PATH" log --oneline -1
+        fi
+
+        if [ "$VERIFY_APPLE" = "true" ]; then
+          grep -c 'XCLocalSwiftPackageReference "Frameworks/Libbox"' \
+            "src/$CLIENT_PATH/sing-box.xcodeproj/project.pbxproj"
+        fi

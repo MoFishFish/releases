@@ -1,0 +1,137 @@
+name: Patch
+
+# 手动把 release 里的 *-unsigned.ipa 用 MoFishFish/1 的 patch_sb.py 改 bundle id /
+# app group / 显示名，输出 "<原名>.ipa -> <原名>-patched.ipa"（即 unsigned 后面加 -patched），
+# 再上传回同一个 release，并清掉同组旧版 patched。不重签，产物仍供外侧工具签名安装。
+on:
+  workflow_dispatch:
+    inputs:
+      bundle_id:
+        description: "目标 Bundle ID（CFBundleIdentifier / BasePackageIdentifier）"
+        required: true
+        default: "com.ey51g.rotu"
+        type: string
+      app_group:
+        description: "目标 App Group（AppGroupIdentifier）"
+        required: true
+        default: "group.pingxiu.top"
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: patch
+  cancel-in-progress: false
+
+jobs:
+  patch_ipas:
+    name: Patch IPAs
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: MoFishFish/workflows/checkout@v1
+        with:
+          fetch-depth: 1
+          path: patcher
+          sparse-checkout: scripts/py
+          repository: MoFishFish/1
+          token: ${{ secrets.GH_TOKEN }}
+
+      - name: Patch Unsigned IPAs
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          BUNDLE_ID: ${{ inputs.bundle_id }}
+          APP_GROUP: ${{ inputs.app_group }}
+          ASSET_PATTERN: '*-unsigned.ipa'
+          RELEASE_TAG: latest
+        run: |
+          set -euo pipefail
+          mkdir -p dist out
+          gh release download "$RELEASE_TAG" --repo "$GH_REPO" --dir dist --pattern "$ASSET_PATTERN"
+
+          shopt -s nullglob
+          files=(dist/*-unsigned.ipa)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "::error::没有匹配到 unsigned IPA (pattern: $ASSET_PATTERN)"
+            exit 1
+          fi
+
+          for f in "${files[@]}"; do
+            base="$(basename "$f")"
+            # ...-unsigned.ipa -> ...-unsigned-patched.ipa（在 unsigned 后加 -patched）
+            out="out/${base%.ipa}-patched.ipa"
+            echo "=== $base -> $(basename "$out")"
+            python3 patcher/scripts/py/patch_sb.py "$f" "$out" "$BUNDLE_ID" "$APP_GROUP"
+          done
+
+      - name: Upload Artifact
+        uses: MoFishFish/workflows/upload-artifact@v1
+        with:
+          name: patched-ipas
+          path: out/*.ipa
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+  publish_release:
+    name: Publish Release
+    needs: patch_ipas
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download Artifact
+        uses: MoFishFish/workflows/download-artifact@v1
+        with:
+          name: patched-ipas
+          path: dist
+
+      - name: Publish Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: latest
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          assets=(dist/*.ipa)
+          if [ "${#assets[@]}" -eq 0 ]; then
+            echo "::error::没有可发布的 patched IPA"
+            exit 1
+          fi
+          # 分组键 = 去掉版本段后的剩余部分（与 build 的 publish 一致）：
+          #   SFI-1.15.0-beta.8-ios-arm64-unsigned-patched.ipa
+          #     -> SFI-ios-arm64-unsigned-patched.ipa
+          #   SFI-1.15.0-beta.2-reF1nd-ios-arm64-unsigned-patched.ipa
+          #     -> SFI-reF1nd-ios-arm64-unsigned-patched.ipa
+          group_of() {
+            printf '%s\n' "$1" | sed -E 's/-([0-9]+\.[0-9]+(\.[0-9]+)?(-(alpha|beta|rc)[0-9.]*)?)-/-/'
+          }
+          has_version() { printf '%s' "$1" | grep -q -- '-[0-9][0-9]*\.[0-9]'; }
+
+          NEW_NAMES="$(for f in "${assets[@]}"; do basename "$f"; done)"
+          NEW_GROUPS="$(for f in "${assets[@]}"; do group_of "$(basename "$f")"; done | sort -u)"
+
+          gh release upload "$RELEASE_TAG" --repo "$GH_REPO" --clobber "${assets[@]}"
+          echo "uploaded: $(printf '%s\n' "${assets[@]}" | xargs -n1 basename | tr '\n' ' ')"
+
+          # 上传成功后再清同组旧版 patched（版本号变了文件名就变了，
+          # --clobber 覆盖不到旧文件）；unsigned 原包分组不同，不受影响，
+          # 本次没 patch 的变体（official/reF1nd）分组不同，也保留。
+          while IFS= read -r name; do
+            [ -z "$name" ] && continue
+            if printf '%s\n' "$NEW_NAMES" | grep -qxF "$name"; then
+              continue
+            fi
+            g="$(group_of "$name")"
+            if printf '%s\n' "$NEW_GROUPS" | grep -qxF "$g" && has_version "$name"; then
+              echo "removing old asset: $name (group $g)"
+              gh release delete-asset "$RELEASE_TAG" "$name" --repo "$GH_REPO" --yes || true
+            fi
+          done < <(gh release view "$RELEASE_TAG" --repo "$GH_REPO" --json assets -q '.assets[].name')
+          # 与 build 的 publish 一致：更新 release 标题时间戳和说明
+          TITLE="$(date -u +%Y%m%d%H%M)"
+          STAMP="$(date -u "+%Y-%m-%d %H:%M UTC")"
+          gh release edit "$RELEASE_TAG" --repo "$GH_REPO" --title "$TITLE" --notes "$STAMP" --latest

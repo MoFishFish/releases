@@ -1,0 +1,27 @@
+name: Patch Libbox Compat
+description: Apply the libbox compatibility patch to a sing-box-for-apple checkout
+
+inputs:
+  client-dir:
+    description: Path to the sing-box-for-apple checkout
+    required: false
+    default: src/clients/apple
+  token:
+    description: Token used to fetch the patch scripts
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Checkout
+      uses: MoFishFish/workflows/checkout@v1
+      with:
+        fetch-depth: 1
+        path: wf
+        sparse-checkout: scripts/py
+        repository: MoFishFish/1
+        token: ${{ inputs.token }}
+
+    - name: Patch
+      shell: bash
+      run: python3 wf/scripts/py/patch_libbox_compat.py "${{ inputs.client-dir }}"

@@ -1,0 +1,80 @@
+name: Resolve Version Tag
+description: Resolve the version string from a checked-out sing-box repo
+
+inputs:
+  dir:
+    description: Checked-out repo path
+    required: false
+    default: src
+  core-ref:
+    description: User supplied tag (takes precedence when it is a real tag)
+    required: false
+    default: ''
+  include:
+    description: Regex to keep only matching tags
+    required: false
+    default: ''
+  exclude:
+    description: Regex to drop matching tags
+    required: false
+    default: ''
+
+outputs:
+  version:
+    description: Resolved version string
+    value: ${{ steps.ver.outputs.version }}
+
+runs:
+  using: composite
+  steps:
+    - id: ver
+      shell: bash
+      env:
+        INPUT_DIR: ${{ inputs.dir }}
+        INPUT_CORE_REF: ${{ inputs.core-ref }}
+        TAG_INCLUDE: ${{ inputs.include }}
+        TAG_EXCLUDE: ${{ inputs.exclude }}
+      run: |
+        set -euo pipefail
+        # 1) user supplied a real tag -> use it
+        if [ -n "$INPUT_CORE_REF" ] && git -C "$INPUT_DIR" ls-remote --tags origin "$INPUT_CORE_REF" 2>/dev/null | grep -q .; then
+          V="${INPUT_CORE_REF#v}"
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          echo "version=$V (from core ref)"
+          exit 0
+        fi
+        # 2) HEAD points at a tag -> use that tag
+        CORE_SHA="$(git -C "$INPUT_DIR" rev-parse HEAD)"
+        TAG_BY_SHA="$(git -C "$INPUT_DIR" ls-remote --tags origin 2>/dev/null \
+                      | awk -v s="$CORE_SHA" '$1==s {print $2}' | sed 's#refs/tags/##' \
+                      | grep -E '^v[0-9]' | grep -v '\^{}' | head -1 || true)"
+        if [ -n "$TAG_BY_SHA" ]; then
+          V="${TAG_BY_SHA#v}"
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          echo "version=$V (from HEAD tag $TAG_BY_SHA)"
+          exit 0
+        fi
+        # 3) fall back to the highest tag (filtered)
+        RAW="$(git -C "$INPUT_DIR" ls-remote --tags --refs origin 2>/dev/null \
+               | sed 's#.*refs/tags/##' | grep -E '^v[0-9]' || true)"
+        if [ -n "${TAG_INCLUDE:-}" ]; then
+          F="$(printf '%s\n' "$RAW" | grep -E -e "$TAG_INCLUDE" || true)"
+          [ -n "$F" ] && RAW="$F"
+        fi
+        if [ -n "${TAG_EXCLUDE:-}" ]; then
+          F="$(printf '%s\n' "$RAW" | grep -vE -e "$TAG_EXCLUDE" || true)"
+          [ -n "$F" ] && RAW="$F"
+        fi
+        V="$(printf '%s\n' "$RAW" | python3 -c '
+        import re, sys
+        def key(s):
+            s = s.strip().lstrip("v")
+            return [(0, int(p)) if p.isdigit() else (1, p)
+                    for p in re.split(r"[.\-+]", s)]
+        tags = [t for t in (l.strip() for l in sys.stdin) if t]
+        print(sorted(tags, key=key)[-1] if tags else "dev")
+        ')"
+        V="${V#v}"
+        [ -z "$V" ] && V="dev"
+        echo "version=$V"
+        echo "version=$V" >> "$GITHUB_OUTPUT"
